@@ -15,9 +15,21 @@ const CURSOS = [
 let sb = null;
 
 // Respaldo SOLO para desarrollo local.
+function isLocalHost(host) {
+  if (!host) return true;
+  const h = String(host).toLowerCase();
+  if (h === 'localhost' || h === '[::1]' || h === '::1' || h === '0.0.0.0') return true;
+  if (h.endsWith('.local')) return true;
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
 function loadLocalConfig() {
   const h = location.hostname;
-  const esLocal = location.protocol === 'file:' || h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
+  const esLocal = location.protocol === 'file:' || isLocalHost(h);
   if (!esLocal) return Promise.resolve(null);
   return new Promise((resolve) => {
     const s = document.createElement('script');
@@ -39,11 +51,23 @@ async function initSupabase() {
     motivo = err.message;
     cfg = await loadLocalConfig();   
   }
-  if (cfg && cfg.SUPABASE_URL && cfg.SUPABASE_ANON_KEY && !/TU_SUPABASE/.test(cfg.SUPABASE_URL + cfg.SUPABASE_ANON_KEY)) {
+  const url = cfg?.SUPABASE_URL || '';
+  const anonKey = cfg?.SUPABASE_ANON_KEY || '';
+  const tienePlaceholders = /TU_SUPABASE|clave/i.test(url + anonKey);
+  const urlValida = /^https:\/\/[^ ]+$/i.test(url);
+  const anonValida = typeof anonKey === 'string' && anonKey.length > 20 && !anonKey.startsWith('sb_secret_');
+  if (cfg && urlValida && anonValida && !tienePlaceholders) {
     sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY);
     return true;
   }
-  setMsg($('s-msg'), 'No se pudo cargar la configuración de la plataforma. Faltan las variables de entorno SUPABASE_URL y SUPABASE_ANON_KEY en Vercel. En local, crea el archivo config.local.js (copia config.local.example.js) o usa "vercel dev". Detalle: ' + (motivo || 'sin configuración'), 'err');
+  if (cfg && !urlValida) {
+    motivo = 'SUPABASE_URL inválida (debe ser https://<proyecto>.supabase.co)';
+  } else if (cfg && anonKey.startsWith('sb_secret_')) {
+    motivo = 'SUPABASE_ANON_KEY no puede ser una clave secreta (sb_secret_)';
+  } else if (cfg && tienePlaceholders) {
+    motivo = 'config.local.js sigue con placeholders';
+  }
+  setMsg($('s-msg'), 'No se pudo cargar la configuración de la plataforma. Faltan las variables SUPABASE_URL y SUPABASE_ANON_KEY en Vercel o en config.local.js. Detalle: ' + (motivo || 'sin configuración'), 'err');
   $('form-student').querySelectorAll('input,select,button').forEach((el) => { el.disabled = true; });
   return false;
 }
@@ -259,6 +283,7 @@ $('tb-evals').onclick = async (e) => {
 
 /* ---- Pestaña 3: reporte ---- */
 let reportRows = [];
+const reportState = { sortKey: 'updated_at', sortAsc: false };
 
 async function initReport() {
   const { data } = await sb.from('resultados').select('curso,evaluacion_codigo');
@@ -270,7 +295,19 @@ async function initReport() {
 }
 $('r-curso').onchange = loadReport;
 $('r-codigo').onchange = loadReport;
+$('r-search').oninput = () => renderReportTable();
 $('btn-refresh').onclick = initReport;
+$('th-results').onclick = (e) => {
+  const b = e.target.closest('button[data-sort]');
+  if (!b) return;
+  const key = b.dataset.sort;
+  if (reportState.sortKey === key) reportState.sortAsc = !reportState.sortAsc;
+  else {
+    reportState.sortKey = key;
+    reportState.sortAsc = true;
+  }
+  renderReportTable();
+};
 
 async function loadReport() {
   const tb = $('tb-results');
@@ -280,42 +317,126 @@ async function loadReport() {
   if ($('r-codigo').value) q = q.eq('evaluacion_codigo', $('r-codigo').value);
   const { data, error } = await q;
   if (error) { tb.innerHTML = `<tr><td colspan="9">${esc(error.message)}</td></tr>`; return; }
-  reportRows = data;
-  if (!data.length) { tb.innerHTML = '<tr><td colspan="9">No hay resultados con estos filtros.</td></tr>'; return; }
-  tb.innerHTML = data.map((r, i) => `
+  reportRows = data || [];
+  renderReportTable();
+}
+
+function getVisibleReportRows() {
+  const txt = $('r-search').value.trim().toLowerCase();
+  let rows = reportRows;
+  if (txt) {
+    rows = rows.filter((r) => {
+      const bag = [r.curso, r.evaluacion_codigo, r.estudiante_documento, r.estudiante_nombre].map((x) => String(x || '').toLowerCase()).join(' ');
+      return bag.includes(txt);
+    });
+  }
+  const key = reportState.sortKey;
+  const dir = reportState.sortAsc ? 1 : -1;
+  rows = [...rows].sort((a, b) => {
+    const av = a[key];
+    const bv = b[key];
+    const an = Number(av);
+    const bn = Number(bv);
+    if (Number.isFinite(an) && Number.isFinite(bn)) return (an - bn) * dir;
+    return String(av ?? '').localeCompare(String(bv ?? ''), 'es', { sensitivity: 'base' }) * dir;
+  });
+  return rows;
+}
+
+function renderReportTable() {
+  const tb = $('tb-results');
+  const rows = getVisibleReportRows();
+  if (!rows.length) { tb.innerHTML = '<tr><td colspan="9">No hay resultados con estos filtros.</td></tr>'; return; }
+  tb.innerHTML = rows.map((r) => `
     <tr>
       <td>${esc(r.curso)}</td><td>${esc(r.evaluacion_codigo)}</td><td>${esc(r.estudiante_documento)}</td><td>${esc(r.estudiante_nombre)}</td>
       <td>${r.intentos_realizados}</td><td>${fmtNota(r.ultimo_puntaje)}</td><td><strong>${fmtNota(r.mejor_puntaje)}</strong></td>
-      <td><button class="btn sm alert-btn ${(r.infracciones_count || 0) > 0 ? 'has-alerts' : ''}" data-i="${i}" type="button" aria-label="Ver detalle de ${r.infracciones_count || 0} alertas" title="Ver detalle de alertas">${r.infracciones_count || 0}</button></td>
-      <td><button class="btn danger sm" data-delres="${i}" type="button">Eliminar</button></td>
+      <td><button class="btn sm alert-btn ${(r.infracciones_count || 0) > 0 ? 'has-alerts' : ''}" data-action="alerts" data-rowid="${esc(r.id)}" type="button" aria-label="Ver detalle de ${r.infracciones_count || 0} alertas" title="Ver detalle de alertas">${r.infracciones_count || 0}</button></td>
+      <td>
+        <button class="btn sm" data-action="detail" data-rowid="${esc(r.id)}" type="button">Detalle</button>
+        <button class="btn danger sm" data-action="delete" data-rowid="${esc(r.id)}" type="button">Eliminar</button>
+      </td>
     </tr>`).join('');
 }
+
+function findReportRow(rowId) {
+  return reportRows.find((r) => String(r.id) === String(rowId));
+}
+
+function formatDetailAnswer(value) {
+  return String(value || '(sin responder)').split('\n').map((line) => esc(line)).join('<br>');
+}
+
+function detailHtml(r) {
+  const det = Array.isArray(r.detalle_preguntas) ? r.detalle_preguntas : [];
+  if (!det.length) {
+    return '<p>Este resultado no tiene detalle por pregunta guardado. Para nuevos intentos, actualiza Supabase y vuelve a ejecutar.</p>';
+  }
+  return `
+    <p class="muted" style="margin-left:0">${esc(r.estudiante_nombre)} · ${esc(r.estudiante_documento)} · ${esc(r.evaluacion_codigo)}</p>
+    ${det.map((d, i) => `
+      <div class="review ${d.correcta ? 'ok' : 'bad'}">
+        <strong>${i + 1}. ${esc(d.enunciado || d.pregunta_id || 'Pregunta')}</strong> — ${d.correcta ? 'Correcta' : 'Incorrecta'}
+        <div><em>Respuesta estudiante:</em> ${formatDetailAnswer(d.respuesta_estudiante)}</div>
+        <div><em>Respuesta esperada:</em> ${formatDetailAnswer(d.respuesta_correcta)}</div>
+        ${d.correcta ? '' : `<div class="row-end"><button class="btn sm" data-regrade-eval="${esc(r.evaluacion_codigo)}" data-regrade-doc="${esc(r.estudiante_documento)}" data-regrade-question="${esc(d.pregunta_id || '')}" type="button">Reasignar puntaje solo a este estudiante</button></div>`}
+      </div>`).join('')}
+  `;
+}
 $('tb-results').onclick = async (e) => {
-  const del = e.target.closest('button[data-delres]');
-  if (del) {
-    const r = reportRows[Number(del.dataset.delres)];
+  const b = e.target.closest('button[data-action]');
+  if (!b) return;
+  const r = findReportRow(b.dataset.rowid);
+  if (!r) return;
+  if (b.dataset.action === 'delete') {
     if (!r) return;
     if (!confirm(`¿Eliminar el resultado de ${r.estudiante_nombre} (documento ${r.estudiante_documento}) en ${r.evaluacion_codigo}?\n\nSe borrarán sus notas e infracciones y podrá presentar la evaluación desde cero. Esta acción no se puede deshacer.`)) return;
-    del.disabled = true;
+    b.disabled = true;
     const { data, error } = await sb.from('resultados').delete().eq('id', r.id).select();
-    if (error) { alert('No se pudo eliminar: ' + error.message); del.disabled = false; return; }
-    if (!data || !data.length) { alert('No se eliminó ninguna fila. Verifica que tu sesión docente esté activa y que exista la política de borrado para el rol authenticated.'); del.disabled = false; return; }
+    if (error) { alert('No se pudo eliminar: ' + error.message); b.disabled = false; return; }
+    if (!data || !data.length) { alert('No se eliminó ninguna fila. Verifica que tu sesión docente esté activa y que exista la política de borrado para el rol authenticated.'); b.disabled = false; return; }
     loadReport();
     return;
   }
-  const b = e.target.closest('button[data-i]');
+  if (b.dataset.action === 'alerts') {
+    const log = Array.isArray(r.log_infracciones) ? r.log_infracciones : [];
+    openModal(`Alertas de seguridad — ${r.estudiante_nombre}`,
+      log.length ? `<ul class="log-list">${log.map((l) => `<li>${l.intento ? `Intento ${esc(l.intento)} · ` : ''}${esc(l.hora)} — ${esc(l.tipo)}</li>`).join('')}</ul>`
+        : '<p>Sin infracciones registradas.</p>');
+    return;
+  }
+  if (b.dataset.action === 'detail') {
+    openModal(`Detalle de respuestas — ${r.estudiante_nombre}`, detailHtml(r));
+  }
+};
+$('mg-body').onclick = async (e) => {
+  const b = e.target.closest('button[data-regrade-question]');
   if (!b) return;
-  const r = reportRows[Number(b.dataset.i)];
-  const log = Array.isArray(r.log_infracciones) ? r.log_infracciones : [];
-  openModal(`Alertas de seguridad — ${r.estudiante_nombre}`,
-    log.length ? `<ul class="log-list">${log.map((l) => `<li>${l.intento ? `Intento ${esc(l.intento)} · ` : ''}${esc(l.hora)} — ${esc(l.tipo)}</li>`).join('')}</ul>`
-      : '<p>Sin infracciones registradas.</p>');
+  const preguntaId = b.dataset.regradeQuestion;
+  const codigo = b.dataset.regradeEval;
+  const documento = b.dataset.regradeDoc;
+  if (!preguntaId || !codigo || !documento) return;
+  if (!confirm(`¿Reasignar puntaje de la pregunta ${preguntaId} solo para el estudiante ${documento} en la evaluación ${codigo}?`)) return;
+  b.disabled = true;
+  const { error } = await sb.rpc('ajustar_pregunta_estudiante', {
+    p_codigo: codigo,
+    p_documento: documento,
+    p_pregunta_id: preguntaId
+  });
+  if (error) {
+    b.disabled = false;
+    alert(`No se pudo reasignar: ${error.message}\n\nSi la función no existe en Supabase, aplica la actualización SQL de este repositorio.`);
+    return;
+  }
+  await loadReport();
+  openModal('Reasignación completada', `Se reasignó puntaje de la pregunta <strong>${esc(preguntaId)}</strong> para el estudiante <strong>${esc(documento)}</strong> en la evaluación <strong>${esc(codigo)}</strong>.`);
 };
 $('btn-csv').onclick = () => {
-  if (!reportRows.length) { alert('No hay datos para exportar.'); return; }
+  const rows = getVisibleReportRows();
+  if (!rows.length) { alert('No hay datos para exportar.'); return; }
   const head = ['Curso', 'Código', 'Documento', 'Nombre', 'Intentos', 'Última nota', 'Mejor nota', 'Infracciones'];
   const cell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-  const lines = [head.map(cell).join(',')].concat(reportRows.map((r) =>
+  const lines = [head.map(cell).join(',')].concat(rows.map((r) =>
     [r.curso, r.evaluacion_codigo, r.estudiante_documento, r.estudiante_nombre, r.intentos_realizados,
     fmtNota(r.ultimo_puntaje), fmtNota(r.mejor_puntaje), r.infracciones_count || 0].map(cell).join(',')));
   const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
@@ -330,7 +451,7 @@ $('btn-csv').onclick = () => {
    ESTUDIANTE — PASO A: selección y validación de intentos
    ===================================================================== */
 let activeEvals = [];
-const S = { ev: null, prev: null, nombre: '', doc: '', intento: 1, questions: [], active: false, submitting: false, log: [], timer: null, endAt: 0 };
+const S = { ev: null, prev: null, nombre: '', doc: '', intento: 1, questions: [], active: false, submitting: false, log: [], timer: null, endAt: 0, submitArmUntil: 0, submitModalOpen: false };
 
 async function loadActiveEvaluations() {
   const { data, error } = await sb.from('evaluaciones')
@@ -416,10 +537,16 @@ async function prepareQuestions(ev) {
   const chosen = pickBalanced(copy, Math.min(ev.preguntas_por_intento || copy.length, copy.length));
   for (const q of chosen) {
     q.tipo = q.tipo === 'ordenar' ? 'ordenar' : 'multiple';
-    q.hash = await sha256(b64decode(q.respuestaCodificada));
+    q.sel = undefined;
+    q.correctRaw = b64decode(q.respuestaCodificada);
+    q.hash = await sha256(q.correctRaw);
     delete q.respuestaCodificada;
-    if (q.tipo === 'multiple') q.opts = shuffle(q.opciones);
-    else q.items = shuffle(q.opciones.map((t, i) => ({ t, i })));
+    if (q.tipo === 'multiple') {
+      q.opts = shuffle(q.opciones);
+    } else {
+      q.items = shuffle(q.opciones.map((t, i) => ({ t, i })));
+      q.initialOrder = q.items.map((it) => it.i).join('|');
+    }
   }
   return chosen;
 }
@@ -490,6 +617,8 @@ async function startExam() {
   }
   S.log = [];
   S.submitting = false;
+  S.submitArmUntil = 0;
+  S.submitModalOpen = false;
   S.active = true;
   if (!fsSupported) logInf('Dispositivo sin soporte Fullscreen API (móvil)');
   $('btn-admin').hidden = true;
@@ -497,6 +626,8 @@ async function startExam() {
   $('stepInfo').hidden = true;
   $('report').hidden = true;
   $('exam').hidden = false;
+  $('btn-submit').disabled = false;
+  $('modal-submit-confirm').hidden = true;
   $('exam-title').textContent = S.ev.titulo;
   renderQuestions();
   window.scrollTo(0, 0);
@@ -533,8 +664,11 @@ function renderQuestions() {
       q.opts.forEach((o, i) => {
         const lab = document.createElement('label');
         lab.className = 'opt';
-        lab.innerHTML = `<input type="radio" name="${esc(q.id)}" value="${i}"><span>${esc(o)}</span>`;
-        lab.querySelector('input').onchange = () => { q.sel = o; updateProgress(); };
+        lab.innerHTML = `<input type="radio" name="q-${idx}" value="${i}"><span>${esc(o)}</span>`;
+        lab.querySelector('input').onchange = () => {
+          q.sel = o;
+          updateProgress();
+        };
         body.appendChild(lab);
       });
     } else {
@@ -548,8 +682,13 @@ function renderQuestions() {
   Prism.highlightAllUnder(cont);
   updateProgress();
 }
+function isAnswered(q) {
+  if (q.tipo === 'multiple') return q.sel !== undefined;
+  if (q.tipo === 'ordenar') return q.items.map((it) => it.i).join('|') !== q.initialOrder;
+  return false;
+}
 function updateProgress() {
-  const done = S.questions.filter((q) => q.tipo === 'ordenar' || q.sel !== undefined).length;
+  const done = S.questions.filter((q) => isAnswered(q)).length;
   $('exam-progress').textContent = `${done}/${S.questions.length} respondidas`;
 }
 function drawOrder(q, ul) {
@@ -568,6 +707,7 @@ function drawOrder(q, ul) {
       const [x] = q.items.splice(from, 1);
       q.items.splice(to, 0, x);
       drawOrder(q, ul);
+      updateProgress();
     };
     up.onclick = () => move(pos, pos - 1);
     down.onclick = () => move(pos, pos + 1);
@@ -584,10 +724,24 @@ function drawOrder(q, ul) {
    PASO E: calificación, guardado y reporte
    ===================================================================== */
 $('btn-submit').onclick = () => {
-  const sinResp = S.questions.filter((q) => q.tipo === 'multiple' && q.sel === undefined).length;
+  if (S.submitting) return;
+  const sinResp = S.questions.filter((q) => !isAnswered(q)).length;
   const txt = sinResp ? `Tienes ${sinResp} pregunta(s) sin responder. ¿Enviar de todos modos?` : '¿Enviar la evaluación ahora?';
-  if (confirm(txt)) submitExam(false);
+  $('submit-confirm-text').textContent = txt;
+  $('modal-submit-confirm').hidden = false;
+  S.submitModalOpen = true;
+  S.submitArmUntil = Date.now() + 3000;
 };
+
+$('btn-submit').ondblclick = () => {
+  if (S.submitting) return;
+  if (Date.now() <= S.submitArmUntil) submitExam(false);
+};
+$('submit-cancel').onclick = () => {
+  $('modal-submit-confirm').hidden = true;
+  S.submitModalOpen = false;
+};
+$('submit-confirm').onclick = () => submitExam(false);
 
 function moduleBars(desglose) {
   if (!desglose) return '';
@@ -601,6 +755,9 @@ function moduleBars(desglose) {
 async function submitExam(auto) {
   if (S.submitting) return;
   S.submitting = true;
+  $('modal-submit-confirm').hidden = true;
+  S.submitModalOpen = false;
+  S.submitArmUntil = 0;
   clearInterval(S.timer);
   S.active = false;                // detener auditoría antes de salir de pantalla completa
   $('modal-fs').hidden = true;
@@ -614,7 +771,21 @@ async function submitExam(auto) {
     const given = q.tipo === 'ordenar' ? q.items.map((x) => x.i).join(',') : (q.sel ?? '');
     const ok = (await sha256(given)) === q.hash;
     const mostrado = q.tipo === 'ordenar' ? q.items.map((x) => x.t).join('\n') : (q.sel ?? '(sin responder)');
-    detalle.push({ q, ok, mostrado });
+    const correcto = q.tipo === 'ordenar'
+      ? String(q.correctRaw || '').split(',').map((x) => Number(x.trim())).filter((n) => Number.isInteger(n)).map((i) => q.opciones?.[i]).filter((x) => x !== undefined).join('\n')
+      : (q.correctRaw || '(sin clave)');
+    detalle.push({
+      q, ok, mostrado,
+      payload: {
+        pregunta_id: q.id || null,
+        modulo: q.modulo || null,
+        enunciado: q.enunciado || '',
+        tipo: q.tipo,
+        respuesta_estudiante: mostrado,
+        respuesta_correcta: correcto || String(q.correctRaw || ''),
+        correcta: ok
+      }
+    });
     const d = (desglose[q.modulo] = desglose[q.modulo] || { correctas: 0, total: 0, porcentaje: 0 });
     d.total++;
     if (ok) d.correctas++;
@@ -629,7 +800,7 @@ async function submitExam(auto) {
   let saveError = null, mejor = Math.max(Number(S.prev?.mejor_puntaje) || 0, nota), intentos = S.intento;
   const cleanLog = S.log.map(({ hora, tipo, intento }) => ({ hora, tipo, intento }));
   try {
-    const { data: saved, error: saveErr } = await sb.rpc('registrar_resultado', {
+    let { data: saved, error: saveErr } = await sb.rpc('registrar_resultado', {
       p_codigo: S.ev.codigo,
       p_curso: S.ev.curso,
       p_nombre: S.nombre,
@@ -637,8 +808,21 @@ async function submitExam(auto) {
       p_nota: nota,
       p_porcentaje: porcentaje,
       p_infracciones: cleanLog,
-      p_desglose: desglose
+      p_desglose: desglose,
+      p_detalle: detalle.map((d) => d.payload)
     });
+    if (saveErr && /p_detalle|registrar_resultado/i.test(saveErr.message || '')) {
+      ({ data: saved, error: saveErr } = await sb.rpc('registrar_resultado', {
+        p_codigo: S.ev.codigo,
+        p_curso: S.ev.curso,
+        p_nombre: S.nombre,
+        p_documento: S.doc,
+        p_nota: nota,
+        p_porcentaje: porcentaje,
+        p_infracciones: cleanLog,
+        p_desglose: desglose
+      }));
+    }
     if (saveErr) throw saveErr;
     const row = Array.isArray(saved) ? saved[0] : saved;
     if (row) { mejor = Number(row.mejor_puntaje); intentos = row.intentos_realizados; }

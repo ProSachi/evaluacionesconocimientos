@@ -2,3 +2,7 @@ config.local.js
 .env.local
 .vercel
 node_modules
+Aplicación Evaluaciones.txt
+aplicacionPrompt.md
+supabaseIntruction.md
+tratamientoDatos.md
