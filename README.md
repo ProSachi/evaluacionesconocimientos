@@ -114,101 +114,14 @@ CREATE POLICY "Docente gestiona resultados"
   ON public.resultados FOR ALL TO authenticated
   USING (true) WITH CHECK (true);
 
-CREATE OR REPLACE FUNCTION public.consultar_intentos(
-  p_codigo TEXT,
-  p_documento TEXT
-)
-RETURNS JSONB
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
-AS $$
-DECLARE
-  v_reg RECORD;
-BEGIN
-  SELECT intentos_realizados, ultimo_puntaje, mejor_puntaje,
-         infracciones_count, desglose_modulos
-    INTO v_reg
-    FROM public.resultados
-   WHERE evaluacion_codigo = p_codigo
-     AND estudiante_documento = p_documento
-   LIMIT 1;
-
-  IF NOT FOUND THEN
-    RETURN NULL;
-  END IF;
-
-  RETURN to_jsonb(v_reg);
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION public.registrar_resultado(
-  p_codigo TEXT,
-  p_curso TEXT,
-  p_nombre TEXT,
-  p_documento TEXT,
-  p_nota NUMERIC,
-  p_porcentaje NUMERIC,
-  p_infracciones JSONB,
-  p_desglose JSONB
-)
-RETURNS JSONB
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
-AS $$
-DECLARE
-  v_reg public.resultados%ROWTYPE;
-  v_infracciones_count INTEGER := jsonb_array_length(COALESCE(p_infracciones, '[]'::jsonb));
-BEGIN
-  SELECT *
-    INTO v_reg
-    FROM public.resultados
-   WHERE evaluacion_codigo = p_codigo
-     AND estudiante_documento = p_documento
-   FOR UPDATE;
-
-  IF NOT FOUND THEN
-    INSERT INTO public.resultados (
-      evaluacion_codigo, curso, estudiante_nombre, estudiante_documento,
-      intentos_realizados, ultimo_puntaje, mejor_puntaje, porcentaje,
-      infracciones_count, log_infracciones, desglose_modulos
-    )
-    VALUES (
-      p_codigo, p_curso, p_nombre, p_documento, 1, p_nota, p_nota,
-      p_porcentaje, v_infracciones_count,
-      COALESCE(p_infracciones, '[]'::jsonb),
-      COALESCE(p_desglose, '{}'::jsonb)
-    )
-    RETURNING * INTO v_reg;
-  ELSE
-    UPDATE public.resultados
-       SET curso = p_curso,
-           estudiante_nombre = p_nombre,
-           intentos_realizados = v_reg.intentos_realizados + 1,
-           ultimo_puntaje = p_nota,
-           mejor_puntaje = GREATEST(v_reg.mejor_puntaje, p_nota),
-           porcentaje = p_porcentaje,
-           infracciones_count = v_reg.infracciones_count + v_infracciones_count,
-           log_infracciones = COALESCE(v_reg.log_infracciones, '[]'::jsonb)
-             || COALESCE(p_infracciones, '[]'::jsonb),
-           desglose_modulos = COALESCE(p_desglose, '{}'::jsonb),
-           updated_at = NOW()
-     WHERE id = v_reg.id
-     RETURNING * INTO v_reg;
-  END IF;
-
-  RETURN to_jsonb(v_reg);
-END;
-$$;
-
-GRANT EXECUTE ON FUNCTION public.consultar_intentos(TEXT, TEXT) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.registrar_resultado(
-  TEXT, TEXT, TEXT, TEXT, NUMERIC, NUMERIC, JSONB, JSONB
-) TO anon, authenticated;
+-- IMPORTANTE:
+-- No uses RPC legacy para resultados.
+-- Aplica el patch de seguridad del archivo SUPABASE-SECURITY-PATCH.md,
+-- que crea consultar_intentos minimalista y registrar_resultado_seguro
+-- con cálculo de nota en servidor.
 ```
 
-La aplicación consulta las evaluaciones activas como usuario anónimo. Los resultados no se exponen mediante una política de lectura pública: el estudiante solo consulta su estado y registra su resultado mediante las funciones RPC anteriores. El docente, una vez autenticado, puede consultar la tabla completa.
+La aplicación consulta las evaluaciones activas como usuario anónimo. Los resultados no se exponen mediante una política de lectura pública: el estudiante solo consulta su estado de intentos y registra su resultado mediante la RPC segura (`registrar_resultado_seguro`) definida en `SUPABASE-SECURITY-PATCH.md`. El docente, una vez autenticado, puede consultar la tabla completa.
 
 ### Paso 3: crear el usuario docente
 
@@ -364,7 +277,7 @@ La aplicación trata nombre, documento, respuestas, calificaciones e indicadores
 | El docente no puede iniciar sesión | Confirma que el usuario exista en Supabase Auth y que la contraseña sea correcta. |
 | El reporte no carga | Revisa la política para `authenticated` sobre `resultados` y la sesión del docente. |
 | El JSON no se puede cargar | Comprueba los campos obligatorios y que `respuestaCodificada` sea Base64 válido. |
-| La evaluación no guarda el resultado | Confirma que las funciones `consultar_intentos` y `registrar_resultado` existan y tengan permisos de ejecución. |
+| La evaluación no guarda el resultado | Confirma que aplicaste `SUPABASE-SECURITY-PATCH.md` y que existen `consultar_intentos` (minimalista) y `registrar_resultado_seguro` con permisos de ejecución. |
 
 ## 10. Seguridad de configuración
 
@@ -376,159 +289,12 @@ Los valores reales deben permanecer únicamente en:
 
 Este README, `config.local.example.js`, el código del navegador y los archivos públicos de Vercel solo deben contener nombres de variables o valores de ejemplo no funcionales.
 
-## 11. Actualización SQL para detalle por pregunta y recalificación masiva
+## 11. Patch SQL obligatorio de seguridad
 
-Para habilitar en el reporte docente:
-- detalle de preguntas/respuestas por estudiante,
-- búsqueda y ordenamiento en resultados (frontend),
-- y reasignación de puntaje por pregunta para un estudiante puntual,
+Para habilitar detalle por pregunta, recalificación por estudiante y cierre de vulnerabilidades de exposición/manipulación:
 
-ejecuta este script en **Supabase SQL Editor**:
+1. Abre `SUPABASE-SECURITY-PATCH.md`.
+2. Ejecuta el script completo en **Supabase SQL Editor**.
+3. Verifica los pasos del bloque **“Verificación rápida después del patch”**.
 
-```sql
-ALTER TABLE public.resultados
-  ADD COLUMN IF NOT EXISTS detalle_preguntas JSONB DEFAULT '[]'::jsonb;
-
-CREATE OR REPLACE FUNCTION public.registrar_resultado(
-  p_codigo TEXT,
-  p_curso TEXT,
-  p_nombre TEXT,
-  p_documento TEXT,
-  p_nota NUMERIC,
-  p_porcentaje NUMERIC,
-  p_infracciones JSONB,
-  p_desglose JSONB,
-  p_detalle JSONB DEFAULT '[]'::jsonb
-)
-RETURNS JSONB
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
-AS $$
-DECLARE
-  v_reg public.resultados%ROWTYPE;
-  v_infracciones_count INTEGER := jsonb_array_length(COALESCE(p_infracciones, '[]'::jsonb));
-BEGIN
-  SELECT *
-    INTO v_reg
-    FROM public.resultados
-   WHERE evaluacion_codigo = p_codigo
-     AND estudiante_documento = p_documento
-   FOR UPDATE;
-
-  IF NOT FOUND THEN
-    INSERT INTO public.resultados (
-      evaluacion_codigo, curso, estudiante_nombre, estudiante_documento,
-      intentos_realizados, ultimo_puntaje, mejor_puntaje, porcentaje,
-      infracciones_count, log_infracciones, desglose_modulos, detalle_preguntas
-    )
-    VALUES (
-      p_codigo, p_curso, p_nombre, p_documento, 1, p_nota, p_nota,
-      p_porcentaje, v_infracciones_count,
-      COALESCE(p_infracciones, '[]'::jsonb),
-      COALESCE(p_desglose, '{}'::jsonb),
-      COALESCE(p_detalle, '[]'::jsonb)
-    )
-    RETURNING * INTO v_reg;
-  ELSE
-    UPDATE public.resultados
-       SET curso = p_curso,
-           estudiante_nombre = p_nombre,
-           intentos_realizados = v_reg.intentos_realizados + 1,
-           ultimo_puntaje = p_nota,
-           mejor_puntaje = GREATEST(v_reg.mejor_puntaje, p_nota),
-           porcentaje = p_porcentaje,
-           infracciones_count = v_reg.infracciones_count + v_infracciones_count,
-           log_infracciones = COALESCE(v_reg.log_infracciones, '[]'::jsonb)
-             || COALESCE(p_infracciones, '[]'::jsonb),
-           desglose_modulos = COALESCE(p_desglose, '{}'::jsonb),
-           detalle_preguntas = COALESCE(p_detalle, '[]'::jsonb),
-           updated_at = NOW()
-     WHERE id = v_reg.id
-     RETURNING * INTO v_reg;
-  END IF;
-
-  RETURN to_jsonb(v_reg);
-END;
-$$;
-
-CREATE OR REPLACE FUNCTION public.ajustar_pregunta_estudiante(
-  p_codigo TEXT,
-  p_documento TEXT,
-  p_pregunta_id TEXT
-)
-RETURNS JSONB
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
-AS $$
-DECLARE
-  v_row public.resultados%ROWTYPE;
-  v_item JSONB;
-  v_nuevo JSONB;
-  v_detalle JSONB;
-  v_total INTEGER;
-  v_correctas INTEGER;
-  v_porcentaje NUMERIC;
-  v_nota NUMERIC;
-  v_changed BOOLEAN := FALSE;
-BEGIN
-  SELECT *
-    INTO v_row
-    FROM public.resultados
-   WHERE evaluacion_codigo = p_codigo
-     AND estudiante_documento = p_documento
-   FOR UPDATE;
-
-  IF NOT FOUND THEN
-    RETURN jsonb_build_object('updated', false, 'reason', 'resultado no encontrado');
-  END IF;
-
-  v_detalle := COALESCE(v_row.detalle_preguntas, '[]'::jsonb);
-  IF jsonb_typeof(v_detalle) <> 'array' THEN
-    RETURN jsonb_build_object('updated', false, 'reason', 'detalle_preguntas no es array');
-  END IF;
-
-  v_nuevo := '[]'::jsonb;
-  v_total := jsonb_array_length(v_detalle);
-  v_correctas := 0;
-
-  FOR v_item IN SELECT value FROM jsonb_array_elements(v_detalle)
-  LOOP
-    IF COALESCE(v_item->>'pregunta_id', '') = p_pregunta_id THEN
-      v_item := jsonb_set(v_item, '{correcta}', 'true'::jsonb, true);
-      v_item := jsonb_set(v_item, '{ajustada_docente}', 'true'::jsonb, true);
-      v_changed := TRUE;
-    END IF;
-    IF COALESCE((v_item->>'correcta')::BOOLEAN, FALSE) THEN
-      v_correctas := v_correctas + 1;
-    END IF;
-    v_nuevo := v_nuevo || jsonb_build_array(v_item);
-  END LOOP;
-
-  IF NOT v_changed THEN
-    RETURN jsonb_build_object('updated', false, 'reason', 'pregunta no encontrada');
-  END IF;
-
-  v_porcentaje := CASE WHEN v_total = 0 THEN 0 ELSE ROUND((v_correctas::NUMERIC / v_total::NUMERIC) * 1000) / 10 END;
-  v_nota := CASE WHEN v_total = 0 THEN 0 ELSE ROUND((v_correctas::NUMERIC / v_total::NUMERIC) * 50) / 10 END;
-
-  UPDATE public.resultados
-     SET detalle_preguntas = v_nuevo,
-         ultimo_puntaje = v_nota,
-         porcentaje = v_porcentaje,
-         mejor_puntaje = GREATEST(v_row.mejor_puntaje, v_nota),
-         updated_at = NOW()
-   WHERE id = v_row.id;
-
-  RETURN jsonb_build_object('updated', true, 'resultado_id', v_row.id, 'documento', p_documento);
-END;
-$$;
-
-GRANT EXECUTE ON FUNCTION public.registrar_resultado(
-  TEXT, TEXT, TEXT, TEXT, NUMERIC, NUMERIC, JSONB, JSONB, JSONB
-) TO anon, authenticated;
-
-GRANT EXECUTE ON FUNCTION public.ajustar_pregunta_estudiante(TEXT, TEXT, TEXT)
-TO authenticated;
-```
+> **No uses scripts legacy de `registrar_resultado` que aceptan nota/porcentaje del cliente.**

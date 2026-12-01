@@ -125,6 +125,13 @@ function fillSelect(sel, options, firstLabel) {
   sel.innerHTML = (firstLabel ? `<option value="">${esc(firstLabel)}</option>` : '') +
     options.map((o) => `<option value="${esc(o)}">${esc(o)}</option>`).join('');
 }
+function asNum(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+function clamp(n, min, max) {
+  return Math.min(max, Math.max(min, n));
+}
 
 /* =====================================================================
    NAVEGACIÓN ESTUDIANTE / DOCENTE
@@ -498,15 +505,25 @@ $('form-student').onsubmit = async (e) => {
   const box = $('stepInfo');
   let html = `<h2>${esc(ev.titulo)}</h2><p class="muted" style="margin:0 0 1rem">${esc(ev.curso)} · ${ev.duracion_minutos} min · ${Math.min(ev.preguntas_por_intento, ev.preguntas.length)} preguntas</p>`;
 
+  const tieneHistoricoVisible = prev && (prev.mejor_puntaje !== undefined || prev.ultimo_puntaje !== undefined || prev.infracciones_count !== undefined);
   if (hechos >= permitidos) {
     html += `<div class="msg err">Ya usaste todos tus intentos (${hechos}/${permitidos}). No puedes iniciar un nuevo examen.</div>
-      <div class="score-row"><div class="score">Mejor puntaje registrado<b>${fmtNota(prev.mejor_puntaje)}</b></div>
+      <div class="score-row"><div class="score">Intentos usados<b>${hechos}</b></div>
+      <div class="score">Intentos permitidos<b>${permitidos}</b></div>
+      <div class="score">Estado<b>Límite alcanzado</b></div></div>`;
+    if (tieneHistoricoVisible) {
+      html += `<div class="score-row"><div class="score">Mejor puntaje registrado<b>${fmtNota(prev.mejor_puntaje)}</b></div>
       <div class="score">Último puntaje<b>${fmtNota(prev.ultimo_puntaje)}</b></div>
-      <div class="score">Infracciones<b>${prev.infracciones_count || 0}</b></div></div>`;
+      <div class="score">Infracciones<b>${asNum(prev.infracciones_count, 0)}</b></div></div>`;
+    }
     if (Array.isArray(prev.desglose_modulos) || prev.desglose_modulos) html += `<h3>Historial del intento</h3>${moduleBars(prev.desglose_modulos)}`;
   } else {
     if (hechos > 0) {
-      html += `<div class="msg">Tu nota en el intento anterior fue <strong>${fmtNota(prev.ultimo_puntaje)}</strong>. Este es tu intento ${hechos + 1} de ${permitidos}${hechos + 1 === permitidos ? ' y el último' : ''}. Se conservará la mejor calificación.</div>`;
+      if (tieneHistoricoVisible) {
+        html += `<div class="msg">Tu nota en el intento anterior fue <strong>${fmtNota(prev.ultimo_puntaje)}</strong>. Este es tu intento ${hechos + 1} de ${permitidos}${hechos + 1 === permitidos ? ' y el último' : ''}. Se conservará la mejor calificación.</div>`;
+      } else {
+        html += `<div class="msg">Este es tu intento ${hechos + 1} de ${permitidos}${hechos + 1 === permitidos ? ' y el último' : ''}.</div>`;
+      }
     } else {
       html += `<div class="msg">Intento 1 de ${permitidos}. Se conservará tu mejor calificación.</div>`;
     }
@@ -745,10 +762,15 @@ $('submit-confirm').onclick = () => submitExam(false);
 
 function moduleBars(desglose) {
   if (!desglose) return '';
-  return Object.entries(desglose).map(([mod, d]) => {
-    const ok = d.porcentaje >= 70;
-    return `<div class="mod"><div><strong>${esc(mod)}</strong> — ${d.correctas}/${d.total} (${Math.round(d.porcentaje)}%) · ${ok ? 'Tema dominado' : 'A reforzar'}</div>
-      <div class="bar"><span class="${ok ? '' : 'low'}" style="width:${d.porcentaje}%"></span></div></div>`;
+  return Object.entries(desglose).map(([mod, raw]) => {
+    const d = raw && typeof raw === 'object' ? raw : {};
+    const total = Math.max(0, Math.round(asNum(d.total, 0)));
+    const correctas = clamp(Math.round(asNum(d.correctas, 0)), 0, total || 0);
+    const porcentajeCalculado = total > 0 ? (correctas / total) * 100 : 0;
+    const porcentaje = clamp(asNum(d.porcentaje, porcentajeCalculado), 0, 100);
+    const ok = porcentaje >= 70;
+    return `<div class="mod"><div><strong>${esc(mod)}</strong> — ${correctas}/${total} (${Math.round(porcentaje)}%) · ${ok ? 'Tema dominado' : 'A reforzar'}</div>
+      <div class="bar"><span class="${ok ? '' : 'low'}" style="width:${porcentaje}%"></span></div></div>`;
   }).join('');
 }
 
@@ -771,9 +793,6 @@ async function submitExam(auto) {
     const given = q.tipo === 'ordenar' ? q.items.map((x) => x.i).join(',') : (q.sel ?? '');
     const ok = (await sha256(given)) === q.hash;
     const mostrado = q.tipo === 'ordenar' ? q.items.map((x) => x.t).join('\n') : (q.sel ?? '(sin responder)');
-    const correcto = q.tipo === 'ordenar'
-      ? String(q.correctRaw || '').split(',').map((x) => Number(x.trim())).filter((n) => Number.isInteger(n)).map((i) => q.opciones?.[i]).filter((x) => x !== undefined).join('\n')
-      : (q.correctRaw || '(sin clave)');
     detalle.push({
       q, ok, mostrado,
       payload: {
@@ -781,9 +800,8 @@ async function submitExam(auto) {
         modulo: q.modulo || null,
         enunciado: q.enunciado || '',
         tipo: q.tipo,
-        respuesta_estudiante: mostrado,
-        respuesta_correcta: correcto || String(q.correctRaw || ''),
-        correcta: ok
+        respuesta_estudiante_raw: given,
+        respuesta_estudiante: mostrado
       }
     });
     const d = (desglose[q.modulo] = desglose[q.modulo] || { correctas: 0, total: 0, porcentaje: 0 });
@@ -793,41 +811,36 @@ async function submitExam(auto) {
   Object.values(desglose).forEach((d) => { d.porcentaje = Math.round((d.correctas / d.total) * 1000) / 10; });
   const correctas = detalle.filter((d) => d.ok).length;
   const total = detalle.length;
-  const porcentaje = Math.round((correctas / total) * 1000) / 10;
-  const nota = Math.round((correctas / total) * 50) / 10;
+  let porcentaje = Math.round((correctas / total) * 1000) / 10;
+  let nota = Math.round((correctas / total) * 50) / 10;
 
   // Guardado en Supabase mediante RPC (el servidor acumula intentos, mejor nota e infracciones)
   let saveError = null, mejor = Math.max(Number(S.prev?.mejor_puntaje) || 0, nota), intentos = S.intento;
   const cleanLog = S.log.map(({ hora, tipo, intento }) => ({ hora, tipo, intento }));
   try {
-    let { data: saved, error: saveErr } = await sb.rpc('registrar_resultado', {
+    const { data: saved, error: saveErr } = await sb.rpc('registrar_resultado_seguro', {
       p_codigo: S.ev.codigo,
       p_curso: S.ev.curso,
       p_nombre: S.nombre,
       p_documento: S.doc,
-      p_nota: nota,
-      p_porcentaje: porcentaje,
       p_infracciones: cleanLog,
-      p_desglose: desglose,
       p_detalle: detalle.map((d) => d.payload)
     });
-    if (saveErr && /p_detalle|registrar_resultado/i.test(saveErr.message || '')) {
-      ({ data: saved, error: saveErr } = await sb.rpc('registrar_resultado', {
-        p_codigo: S.ev.codigo,
-        p_curso: S.ev.curso,
-        p_nombre: S.nombre,
-        p_documento: S.doc,
-        p_nota: nota,
-        p_porcentaje: porcentaje,
-        p_infracciones: cleanLog,
-        p_desglose: desglose
-      }));
-    }
     if (saveErr) throw saveErr;
     const row = Array.isArray(saved) ? saved[0] : saved;
-    if (row) { mejor = Number(row.mejor_puntaje); intentos = row.intentos_realizados; }
+    if (row) {
+      mejor = Number(row.mejor_puntaje);
+      intentos = asNum(row.intentos_realizados, S.intento);
+      nota = asNum(row.ultimo_puntaje, nota);
+      porcentaje = asNum(row.porcentaje, porcentaje);
+    }
   } catch (err) {
-    saveError = err.message || String(err);
+    const msg = err.message || String(err);
+    if (/registrar_resultado_seguro|function .* does not exist|PGRST202/i.test(msg)) {
+      saveError = 'Falta aplicar la actualización de seguridad en Supabase (archivo SUPABASE-SECURITY-PATCH.md).';
+    } else {
+      saveError = msg;
+    }
   }
 
   renderReport({ nota, mejor, intentos, porcentaje, desglose, detalle, auto, saveError });
@@ -835,7 +848,8 @@ async function submitExam(auto) {
 
 function renderReport({ nota, mejor, intentos, porcentaje, desglose, detalle, auto, saveError }) {
   const permitidos = S.ev.intentos_permitidos || 2;
-  const restantes = Math.max(0, permitidos - intentos);
+  const intentosUsados = asNum(intentos, S.intento);
+  const restantes = Math.max(0, permitidos - intentosUsados);
   $('exam').hidden = true;
   $('btn-admin').hidden = false;
   const rep = $('report');
@@ -848,7 +862,7 @@ function renderReport({ nota, mejor, intentos, porcentaje, desglose, detalle, au
       <div class="score-row">
         <div class="score">Nota actual<b>${fmtNota(nota)}</b>${porcentaje}%</div>
         <div class="score">Mejor nota guardada<b>${fmtNota(mejor)}</b></div>
-        <div class="score">Intentos restantes<b>${restantes}</b>${intentos}/${permitidos} usados</div>
+        <div class="score">Intentos restantes<b>${restantes}</b>${intentosUsados}/${permitidos} usados</div>
       </div>
       <h3>Registro de seguridad (${S.log.length})</h3>
       ${S.log.length ? `<ul class="log-list">${S.log.map((l) => `<li>${esc(l.hora)} — ${esc(l.tipo)}</li>`).join('')}</ul>` : '<p>Sin infracciones registradas.</p>'}

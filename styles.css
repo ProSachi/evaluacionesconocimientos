@@ -207,7 +207,7 @@ tr:hover td{background:rgba(255,255,255,.02)}
   font-size:.86rem;
   border:1px solid #2d2d33;
   background:var(--code-bg);
-  padding-top:2rem;
+  padding:0!important;
 }
 .code::before{
   content:"main.js  •  Node.js v20";
@@ -234,7 +234,12 @@ tr:hover td{background:rgba(255,255,255,.02)}
   background:#ef4444;
   box-shadow:.78rem 0 0 #f59e0b,1.56rem 0 0 #22c55e;
 }
-.code code{font-family:var(--mono)}
+.code code{
+  display:block;
+  font-family:var(--mono);
+  white-space:pre;
+  padding:2.35rem .95rem .95rem;
+}
 
 .token.keyword{color:#f472b6!important}
 .token.function{color:#60a5fa!important}
